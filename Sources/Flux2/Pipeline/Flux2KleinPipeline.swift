@@ -96,7 +96,9 @@ public final class Flux2KleinPipeline {
     guidanceScale: Float = 1.0,
     modelTimestepScale: Float = 0.001,
     images: [MLXArray]? = nil,
-    imageIdScale: Int = 10
+    imageIdScale: Int = 10,
+    progressHandler: DenoiseProgressHandler? = nil,
+    wiredMemoryLimit: Int? = nil
   ) throws -> Flux2KleinPipelineOutput {
     guard let promptEncoder = promptEncoder else {
       throw Flux2KleinPipelineError.promptEncoderReleased
@@ -135,7 +137,9 @@ public final class Flux2KleinPipeline {
       guidanceScale: classifierFreeGuidanceEnabled ? guidanceScale : 1.0,
       modelTimestepScale: modelTimestepScale,
       images: images,
-      imageIdScale: imageIdScale
+      imageIdScale: imageIdScale,
+      progressHandler: progressHandler,
+      wiredMemoryLimit: wiredMemoryLimit
     )
   }
 
@@ -152,7 +156,9 @@ public final class Flux2KleinPipeline {
     guidanceScale: Float = 1.0,
     modelTimestepScale: Float = 0.001,
     images: [MLXArray]? = nil,
-    imageIdScale: Int = 10
+    imageIdScale: Int = 10,
+    progressHandler: DenoiseProgressHandler? = nil,
+    wiredMemoryLimit: Int? = nil
   ) throws -> Flux2KleinPipelineOutput {
     guard let promptEncoder = promptEncoder else {
       throw Flux2KleinPipelineError.promptEncoderReleased
@@ -224,7 +230,9 @@ public final class Flux2KleinPipeline {
       guidanceScale: classifierFreeGuidanceEnabled ? guidanceScale : 1.0,
       modelTimestepScale: modelTimestepScale,
       images: images,
-      imageIdScale: imageIdScale
+      imageIdScale: imageIdScale,
+      progressHandler: progressHandler,
+      wiredMemoryLimit: wiredMemoryLimit
     )
   }
 
@@ -254,7 +262,9 @@ public final class Flux2KleinPipeline {
     guidanceScale: Float,
     modelTimestepScale: Float,
     images: [MLXArray]?,
-    imageIdScale: Int
+    imageIdScale: Int,
+    progressHandler: DenoiseProgressHandler? = nil,
+    wiredMemoryLimit: Int? = nil
   ) throws -> Flux2KleinPipelineOutput {
     guard numInferenceSteps > 0 else {
       throw Flux2KleinPipelineError.invalidNumInferenceSteps(numInferenceSteps)
@@ -305,40 +315,49 @@ public final class Flux2KleinPipeline {
     try scheduler.setTimesteps(numInferenceSteps: numInferenceSteps, sigmas: sigmas, mu: mu)
     scheduler.setBeginIndex(0)
 
-    let denoised = try denoise(
-      latents: prepared.latents,
-      latentIds: prepared.ids,
-      promptEncoding: promptEncoding,
-      negativeEncoding: negativeEncoding,
-      guidanceScale: guidanceScale,
-      modelTimestepScale: modelTimestepScale,
-      imageConditioning: preparedImages.map { (latents: $0.latents, ids: $0.ids) }
-    )
+    let body = { () throws -> Flux2KleinPipelineOutput in
+      let denoised = try self.denoise(
+        latents: prepared.latents,
+        latentIds: prepared.ids,
+        promptEncoding: promptEncoding,
+        negativeEncoding: negativeEncoding,
+        guidanceScale: guidanceScale,
+        modelTimestepScale: modelTimestepScale,
+        imageConditioning: preparedImages.map { (latents: $0.latents, ids: $0.ids) },
+        progressHandler: progressHandler
+      )
 
-    let decoded = try pipeline.decodeLatents(denoised, latentIds: prepared.ids)
+      let decoded = try self.pipeline.decodeLatents(denoised, latentIds: prepared.ids)
 
-    var toEval: [MLXArray] = [
-      denoised,
-      decoded,
-      promptEncoding.promptEmbeds,
-      promptEncoding.textIds,
-      prepared.ids,
-    ]
-    if let preparedImages {
-      toEval.append(preparedImages.latents)
-      toEval.append(preparedImages.ids)
+      var toEval: [MLXArray] = [
+        denoised,
+        decoded,
+        promptEncoding.promptEmbeds,
+        promptEncoding.textIds,
+        prepared.ids,
+      ]
+      if let preparedImages {
+        toEval.append(preparedImages.latents)
+        toEval.append(preparedImages.ids)
+      }
+      MLX.eval(toEval)
+
+      return Flux2KleinPipelineOutput(
+        packedLatents: denoised,
+        decoded: decoded,
+        promptEmbeds: promptEncoding.promptEmbeds,
+        textIds: promptEncoding.textIds,
+        latentIds: prepared.ids,
+        imageLatents: preparedImages?.latents,
+        imageLatentIds: preparedImages?.ids
+      )
     }
-    MLX.eval(toEval)
 
-    return Flux2KleinPipelineOutput(
-      packedLatents: denoised,
-      decoded: decoded,
-      promptEmbeds: promptEncoding.promptEmbeds,
-      textIds: promptEncoding.textIds,
-      latentIds: prepared.ids,
-      imageLatents: preparedImages?.latents,
-      imageLatentIds: preparedImages?.ids
-    )
+    if let limit = wiredMemoryLimit {
+      return try Memory.withWiredLimit(limit, body)
+    } else {
+      return try body()
+    }
   }
 
   private func denoise(
@@ -348,7 +367,9 @@ public final class Flux2KleinPipeline {
     negativeEncoding: Flux2PromptEncoding?,
     guidanceScale: Float,
     modelTimestepScale: Float,
-    imageConditioning: (latents: MLXArray, ids: MLXArray)?
+    imageConditioning: (latents: MLXArray, ids: MLXArray)?,
+    evalInterval: Int = 5,
+    progressHandler: DenoiseProgressHandler? = nil
   ) throws -> MLXArray {
     let stepValues = scheduler.timestepsValues
     let batch = latents.dim(0)
@@ -364,6 +385,7 @@ public final class Flux2KleinPipeline {
       combinedIds = latentIds
     }
 
+    let totalSteps = stepValues.count
     for (stepIndex, step) in stepValues.enumerated() {
       let timestep = MLX.full([batch], values: step).asType(current.dtype)
       var noisePred = predictNoise(
@@ -395,6 +417,16 @@ public final class Flux2KleinPipeline {
         sample: current
       ).prevSample
       current = prev
+
+      if evalInterval > 0, (stepIndex + 1) % evalInterval == 0 {
+        MLX.eval(current)
+      }
+
+      progressHandler?(DenoiseProgress(
+        step: stepIndex + 1,
+        totalSteps: totalSteps,
+        currentLatents: current
+      ))
     }
 
     return current
@@ -430,6 +462,46 @@ public final class Flux2KleinPipeline {
 
     let tokenCount = latents.dim(1)
     return noisePredAll[0..., 0..<tokenCount, 0...]
+  }
+
+  public func generateStream(
+    prompts: [String],
+    height: Int,
+    width: Int,
+    numInferenceSteps: Int,
+    numImagesPerPrompt: Int = 1,
+    latents: MLXArray? = nil,
+    guidanceScale: Float = 1.0,
+    modelTimestepScale: Float = 0.001,
+    images: [MLXArray]? = nil,
+    imageIdScale: Int = 10
+  ) -> AsyncStream<GenerationEvent> {
+    AsyncStream { continuation in
+      do {
+        let output = try generate(
+          prompts: prompts,
+          height: height,
+          width: width,
+          numInferenceSteps: numInferenceSteps,
+          numImagesPerPrompt: numImagesPerPrompt,
+          latents: latents,
+          guidanceScale: guidanceScale,
+          modelTimestepScale: modelTimestepScale,
+          images: images,
+          imageIdScale: imageIdScale,
+          progressHandler: { progress in
+            continuation.yield(.progress(progress))
+          }
+        )
+        continuation.yield(.completed(Flux2PipelineOutput(
+          packedLatents: output.packedLatents,
+          decoded: output.decoded
+        )))
+        continuation.finish()
+      } catch {
+        continuation.finish()
+      }
+    }
   }
 
   private struct ModelIndex: Decodable {
