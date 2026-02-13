@@ -103,7 +103,8 @@ public final class Flux2DevPipeline {
     modelTimestepScale: Float = 0.001,
     images: [MLXArray]? = nil,
     imageIdScale: Int = 10,
-    maxLength: Int? = nil
+    maxLength: Int? = nil,
+    progressHandler: DenoiseProgressHandler? = nil
   ) throws -> Flux2DevPipelineOutput {
     guard let promptEncoder = promptEncoder else {
       throw Flux2DevPipelineError.promptEncoderReleased
@@ -129,7 +130,8 @@ public final class Flux2DevPipeline {
       guidanceScale: guidanceScale,
       modelTimestepScale: modelTimestepScale,
       images: images,
-      imageIdScale: imageIdScale
+      imageIdScale: imageIdScale,
+      progressHandler: progressHandler
     )
   }
 
@@ -144,7 +146,8 @@ public final class Flux2DevPipeline {
     guidanceScale: Float = 4.0,
     modelTimestepScale: Float = 0.001,
     images: [MLXArray]? = nil,
-    imageIdScale: Int = 10
+    imageIdScale: Int = 10,
+    progressHandler: DenoiseProgressHandler? = nil
   ) throws -> Flux2DevPipelineOutput {
     guard let promptEncoder = promptEncoder else {
       throw Flux2DevPipelineError.promptEncoderReleased
@@ -167,7 +170,8 @@ public final class Flux2DevPipeline {
       guidanceScale: guidanceScale,
       modelTimestepScale: modelTimestepScale,
       images: images,
-      imageIdScale: imageIdScale
+      imageIdScale: imageIdScale,
+      progressHandler: progressHandler
     )
   }
 
@@ -187,7 +191,8 @@ public final class Flux2DevPipeline {
     guidanceScale: Float,
     modelTimestepScale: Float,
     images: [MLXArray]?,
-    imageIdScale: Int
+    imageIdScale: Int,
+    progressHandler: DenoiseProgressHandler? = nil
   ) throws -> Flux2DevPipelineOutput {
     guard numInferenceSteps > 0 else {
       throw Flux2DevPipelineError.invalidNumInferenceSteps(numInferenceSteps)
@@ -247,7 +252,9 @@ public final class Flux2DevPipeline {
       txtIds: promptEncoding.textIds,
       imageConditioning: preparedImages.map { (latents: $0.latents, ids: $0.ids) },
       guidance: guidance,
-      modelTimestepScale: modelTimestepScale
+      modelTimestepScale: modelTimestepScale,
+      evalInterval: 5,
+      progressHandler: progressHandler
     )
 
     let decoded = try pipeline.decodeLatents(denoised, latentIds: prepared.ids)
@@ -276,4 +283,45 @@ public final class Flux2DevPipeline {
     )
   }
 
+  public func generateStream(
+    prompts: [String],
+    height: Int,
+    width: Int,
+    numInferenceSteps: Int,
+    numImagesPerPrompt: Int = 1,
+    latents: MLXArray? = nil,
+    guidanceScale: Float = 4.0,
+    modelTimestepScale: Float = 0.001,
+    images: [MLXArray]? = nil,
+    imageIdScale: Int = 10,
+    maxLength: Int? = nil
+  ) -> AsyncStream<GenerationEvent> {
+    AsyncStream { continuation in
+      do {
+        let output = try generate(
+          prompts: prompts,
+          height: height,
+          width: width,
+          numInferenceSteps: numInferenceSteps,
+          numImagesPerPrompt: numImagesPerPrompt,
+          latents: latents,
+          guidanceScale: guidanceScale,
+          modelTimestepScale: modelTimestepScale,
+          images: images,
+          imageIdScale: imageIdScale,
+          maxLength: maxLength,
+          progressHandler: { progress in
+            continuation.yield(.progress(progress))
+          }
+        )
+        continuation.yield(.completed(Flux2PipelineOutput(
+          packedLatents: output.packedLatents,
+          decoded: output.decoded
+        )))
+        continuation.finish()
+      } catch {
+        continuation.finish()
+      }
+    }
+  }
 }
