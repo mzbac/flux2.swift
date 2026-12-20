@@ -172,4 +172,4 @@ Feel free to reference these prompts to validate your environment; recreating th
 
 ## License
 
-Apache-2.0. See `LICENSE`.
+[MITNC-1.0](LICENSE) applies only to original code and documentation by Anchen Li. Outside contributions, including pull request #1, retain their Apache-2.0 terms. Model weights and fixtures are excluded. Third-party materials remain subject to their own terms. See [LICENSE-APACHE](LICENSE-APACHE) for the original Apache-2.0 terms and notices.
